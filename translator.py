@@ -81,7 +81,7 @@ def translate_text(text, source, target, translator_cls=GoogleTranslator,
                    fallback_cls=MyMemoryTranslator, offline_fn=offline_translate):
     """Translate `text` from `source` to `target` (language codes).
 
-    Order: Google -> MyMemory -> offline Argos. The first one that works wins.
+    Order: Google -> offline Argos -> MyMemory. The first one that works wins.
     """
     if text is None or not text.strip():
         raise ValueError("Please enter some text to translate.")
@@ -98,6 +98,19 @@ def translate_text(text, source, target, translator_cls=GoogleTranslator,
     except Exception as exc:
         primary_error = exc
 
+    # Offline neural engine first: it gives consistent results. MyMemory is a database of
+    # user-submitted translations and can return odd matches for short phrases.
+    offline_possible = (
+        offline_fn is not None and source in ARGOS_CODES and target in ARGOS_CODES
+    )
+    if offline_possible:
+        try:
+            result = offline_fn(text, source, target)
+            if result and result.strip():
+                return result
+        except Exception:
+            pass  # not installed, or this language pair is not downloaded
+
     online_backup = (
         fallback_cls is not None
         and source in MYMEMORY_NAMES
@@ -113,17 +126,6 @@ def translate_text(text, source, target, translator_cls=GoogleTranslator,
                 return result
         except Exception:
             pass
-
-    offline_possible = (
-        offline_fn is not None and source in ARGOS_CODES and target in ARGOS_CODES
-    )
-    if offline_possible:
-        try:
-            result = offline_fn(text, source, target)
-            if result and result.strip():
-                return result
-        except Exception:
-            pass  # not installed, or this language pair is not downloaded
 
     raise TranslationError(
         _explain(primary_error, online_backup or offline_possible)
