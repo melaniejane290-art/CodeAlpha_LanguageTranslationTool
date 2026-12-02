@@ -1,4 +1,5 @@
 """Core translation logic (kept separate from the UI so it is easy to test)."""
+import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from io import BytesIO
@@ -9,6 +10,8 @@ from deep_translator.exceptions import TooManyRequests
 MAX_CHARS = 5000
 MYMEMORY_MAX = 500  # the backup service accepts shorter texts
 GOOGLE_TIMEOUT = 10  # seconds to wait for Google before switching to a backup
+GOOGLE_COOLDOWN = 300  # after Google fails, skip it for this many seconds
+_google_blocked_until = 0.0
 AUTO = "auto"
 
 LANGUAGES = {
@@ -101,7 +104,7 @@ def _explain(error, backup_possible):
 
 def translate_text(text, source, target, translator_cls=GoogleTranslator,
                    fallback_cls=MyMemoryTranslator, offline_fn=offline_translate,
-                   google_timeout=GOOGLE_TIMEOUT):
+                   google_timeout=GOOGLE_TIMEOUT, skip_google=False):
     """Translate `text` from `source` to `target` (language codes).
 
     Order: Google -> offline Argos -> MyMemory. The first one that works wins.
@@ -113,16 +116,24 @@ def translate_text(text, source, target, translator_cls=GoogleTranslator,
     if source == target:
         return text  # nothing to do, and avoids a pointless API call
 
-    try:
-        result = _call_with_timeout(
-            lambda: translator_cls(source=source, target=target).translate(text),
-            google_timeout,
-        )
-        if result:
-            return result
-        primary_error = TranslationError("empty result")
-    except Exception as exc:
-        primary_error = exc
+    global _google_blocked_until
+    google_cooling_down = (
+        translator_cls is GoogleTranslator and time.time() < _google_blocked_until
+    )
+    primary_error = TranslationError("Google skipped")
+    if not skip_google and not google_cooling_down:
+        try:
+            result = _call_with_timeout(
+                lambda: translator_cls(source=source, target=target).translate(text),
+                google_timeout,
+            )
+            if result:
+                return result
+            primary_error = TranslationError("empty result")
+        except Exception as exc:
+            primary_error = exc
+            if translator_cls is GoogleTranslator:
+                _google_blocked_until = time.time() + GOOGLE_COOLDOWN  # stop wasting time on it
 
     # Offline neural engine first: it gives consistent results. MyMemory is a database of
     # user-submitted translations and can return odd matches for short phrases.
@@ -138,7 +149,8 @@ def translate_text(text, source, target, translator_cls=GoogleTranslator,
             pass  # not installed, or this language pair is not downloaded
 
     online_backup = (
-        fallback_cls is not None
+        not skip_google
+        and fallback_cls is not None
         and source in MYMEMORY_NAMES
         and target in MYMEMORY_NAMES
         and len(text) <= MYMEMORY_MAX
@@ -153,6 +165,11 @@ def translate_text(text, source, target, translator_cls=GoogleTranslator,
         except Exception:
             pass
 
+    if skip_google:
+        raise TranslationError(
+            "Offline translation failed. Choose a source language (not Auto-detect) and make "
+            "sure the offline languages are installed (see the README)."
+        )
     raise TranslationError(
         _explain(primary_error, online_backup or offline_possible)
     ) from primary_error
