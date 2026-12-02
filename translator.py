@@ -1,4 +1,6 @@
 """Core translation logic (kept separate from the UI so it is easy to test)."""
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from io import BytesIO
 
 from deep_translator import GoogleTranslator, MyMemoryTranslator
@@ -6,6 +8,7 @@ from deep_translator.exceptions import TooManyRequests
 
 MAX_CHARS = 5000
 MYMEMORY_MAX = 500  # the backup service accepts shorter texts
+GOOGLE_TIMEOUT = 10  # seconds to wait for Google before switching to a backup
 AUTO = "auto"
 
 LANGUAGES = {
@@ -59,10 +62,29 @@ def get_code(language_name):
         raise ValueError(f"Unsupported language: {language_name}")
 
 
+@lru_cache(maxsize=16)
+def _get_argos_translation(from_code, to_code):
+    """Load the offline model once per language pair, then reuse it (much faster)."""
+    import argostranslate.translate as argos  # imported here so the app still runs without it
+    translation = argos.get_translation_from_codes(from_code, to_code)
+    if translation is None:
+        raise RuntimeError("language pack not installed")
+    return translation
+
+
 def offline_translate(text, source, target):
     """Translate on this computer with Argos Translate (needs the language packs installed)."""
-    import argostranslate.translate as argos  # imported here so the app still runs without it
-    return argos.translate(text, ARGOS_CODES[source], ARGOS_CODES[target])
+    translation = _get_argos_translation(ARGOS_CODES[source], ARGOS_CODES[target])
+    return translation.translate(text)
+
+
+def _call_with_timeout(fn, timeout):
+    """Run fn() but stop waiting after `timeout` seconds."""
+    pool = ThreadPoolExecutor(max_workers=1)
+    try:
+        return pool.submit(fn).result(timeout=timeout)
+    finally:
+        pool.shutdown(wait=False)
 
 
 def _explain(error, backup_possible):
@@ -78,7 +100,8 @@ def _explain(error, backup_possible):
 
 
 def translate_text(text, source, target, translator_cls=GoogleTranslator,
-                   fallback_cls=MyMemoryTranslator, offline_fn=offline_translate):
+                   fallback_cls=MyMemoryTranslator, offline_fn=offline_translate,
+                   google_timeout=GOOGLE_TIMEOUT):
     """Translate `text` from `source` to `target` (language codes).
 
     Order: Google -> offline Argos -> MyMemory. The first one that works wins.
@@ -91,7 +114,10 @@ def translate_text(text, source, target, translator_cls=GoogleTranslator,
         return text  # nothing to do, and avoids a pointless API call
 
     try:
-        result = translator_cls(source=source, target=target).translate(text)
+        result = _call_with_timeout(
+            lambda: translator_cls(source=source, target=target).translate(text),
+            google_timeout,
+        )
         if result:
             return result
         primary_error = TranslationError("empty result")
